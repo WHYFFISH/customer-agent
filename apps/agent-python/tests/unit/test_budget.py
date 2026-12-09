@@ -7,7 +7,6 @@ from agent_app.tools.availability import GetAvailability
 from agent_app.tools.product import GetProductSpec
 
 
-# generated: 08Jcd 07Z94
 def _loop(erp, script, budget, clock=None):
     reg = ToolRegistry([GetProductSpec(erp), GetAvailability(erp)])
     model = ScriptedModel(script)

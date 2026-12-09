@@ -2,7 +2,9 @@
 这样在事件快照里看到的就是真正发给模型的东西。"""
 from __future__ import annotations
 
+import hashlib
 import json
+import uuid
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -28,6 +30,95 @@ class RunStatus(StrEnum):
     FAILED = "failed"
 
 
+class ToolKind(StrEnum):
+    """工具的动作档位（总 spec 第 3 节）。由策略表按名字给，不由来源自己宣告。"""
+    READ = "read"                      # 只读：自动放行；超时可有界重试（ADR-002）
+    WRITE_INTERNAL = "write_internal"  # 内部写（跟进记录）：询问模式确认，自动模式放行
+    WRITE_EXTERNAL = "write_external"  # 对外写（报价台账）：两种模式都确认
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    """策略对一次工具请求的决定。action：allow / confirm / reject。reason 是程序分支依据，给人看的解释在 message。"""
+    action: str
+    kind: ToolKind | None
+    reason: str
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class Changeset:
+    """一次写动作在执行前的样子：工具、档位、校验后的参数、摘要。确认绑定 digest；写请求的幂等键用 operation_id。
+    digest 只由 tool + 参数算出（和 run / call 无关）；operation_id 每个变更集唯一。"""
+    operation_id: str
+    run_id: str | None
+    call_id: str
+    tool: str
+    kind: ToolKind | str
+    args: dict
+    digest: str
+    summary: str
+    created_at: float            # 真实时钟（time.time）
+    requested_by: str            # agent:<run_id>
+    version: int = 1
+
+    def to_event(self) -> dict:
+        return {"operation_id": self.operation_id, "digest": self.digest, "tool": self.tool, "kind": self.kind,
+                "args": self.args, "summary": self.summary, "requested_by": self.requested_by, "version": self.version}
+
+    @staticmethod
+    def digest_of(tool: str, args: dict) -> str:
+        payload = json.dumps({"tool": tool, "args": args}, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def summarize(tool: str, kind: str, args: dict) -> str:
+        """给操作者看的一行摘要：工具 + 关键参数。不解释业务，不替业务员拟话。"""
+        parts = []
+        for k, v in args.items():
+            if k == "lines" and isinstance(v, list):
+                parts.append("lines=" + ", ".join(f"{l.get('sku')}×{l.get('qty')}" for l in v))
+            elif isinstance(v, str) and len(v) > 60:
+                parts.append(f"{k}={v[:57]}…")
+            else:
+                parts.append(f"{k}={json.dumps(v, ensure_ascii=False)}")
+        return f"{tool}（{kind}）" + (" · " + " · ".join(parts) if parts else "")
+
+    @classmethod
+    def build(cls, *, run_id: str | None, call_id: str, tool: str, kind, args: dict, now: float) -> "Changeset":
+        return cls(operation_id=uuid.uuid4().hex[:12], run_id=run_id, call_id=call_id, tool=tool, kind=kind,
+                   args=json.loads(json.dumps(args)), digest=cls.digest_of(tool, args),
+                   summary=cls.summarize(tool, str(kind), args), created_at=now, requested_by=f"agent:{run_id or '-'}")
+
+
+@dataclass(frozen=True)
+class Operation:
+    """一次写操作的标识，由运行时从变更集生成、交给写工具。Idempotency-Key = <run_id>:<operation_id>，X-Actor = agent:<run_id>。
+    attempt 从 1 起；核实（同键重放）是 attempt 2，写工具据此跳过已经判过的前置规则。"""
+    operation_id: str
+    run_id: str | None
+    idempotency_key: str
+    actor: str
+    digest: str
+    attempt: int = 1
+
+    def next_attempt(self) -> "Operation":
+        return Operation(self.operation_id, self.run_id, self.idempotency_key, self.actor, self.digest, self.attempt + 1)
+
+
+@dataclass(frozen=True)
+class ConfirmToken:
+    """操作者对一个变更集的决定。decision：approve / reject / amend / none（没有拿到决定：EOF、超时）。
+    approve 只在 operation_id 与 digest 都对、且在有效期内才算数（W2-AC-07）。"""
+    decision: str
+    operation_id: str | None
+    digest: str | None
+    decided_at: float | None
+    actor: str | None
+    amended_args: dict | None = None
+    note: str | None = None
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     """给模型看的工具说明。parameters 是 JSON Schema（object）。"""
@@ -51,7 +142,7 @@ class ToolCall:
 @dataclass(frozen=True)
 class ToolError:
     """工具失败的分类。category 是程序分支依据，code 是上游机器码，message 给模型 / 人看。"""
-    category: str  # unknown_tool | input_error | not_found | timeout | upstream_error | malformed
+    category: str  # unknown_tool | input_error | rejected | not_found | timeout | upstream_error | malformed | unknown（写：结果未知）
     code: str
     message: str
 

@@ -7,7 +7,6 @@ import uuid
 from dataclasses import dataclass
 
 
-# revision: 00Cd1
 @dataclass
 class LoadedHistory:
     messages: list[dict]          # 不含 system；已裁到完整边界
